@@ -1,17 +1,18 @@
 """
-Automated YouTube Shorts Generator
-Pipeline: Topic -> Gemini Script -> Edge-TTS Voice + Subtitles -> Pexels Clips -> FFmpeg 9:16 Video -> YouTube Upload (optional)
+Automated YouTube Shorts Generator (Gemini-Only Edition)
+Pipeline: Topic -> Gemini Script -> Edge-TTS Voice + Subtitles -> Animated 9:16 Video (FFmpeg) -> YouTube Upload (optional)
+No Pexels or Pixabay key required!
 """
 import asyncio
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 import edge_tts
-import requests
 from dotenv import load_dotenv
 from google import genai
 from google.oauth2.credentials import Credentials
@@ -29,6 +30,16 @@ FINAL_VIDEO = OUTPUT_DIR / "short.mp4"
 
 VOICE = os.getenv("EDGE_TTS_VOICE", "en-US-AndrewNeural")
 PRIVACY_STATUS = os.getenv("YOUTUBE_PRIVACY", "private")
+
+FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+THEMES = [
+    ("0x0f172a", "0x38bdf8", "0x1e293b"),  # Midnight Blue + Sky
+    ("0x18181b", "0xa78bfa", "0x27272a"),  # Charcoal + Violet
+    ("0x06201b", "0x34d399", "0x0f352e"),  # Deep Forest + Emerald
+    ("0x1f1420", "0xf472b6", "0x312033"),  # Dark Plum + Pink
+    ("0x1c1917", "0xfbbf24", "0x292524"),  # Warm Slate + Amber
+]
 
 
 def pick_next_topic() -> str:
@@ -60,8 +71,7 @@ Return ONLY valid JSON with these exact keys:
 {{
   "title": "Short catchy title under 65 characters",
   "description": "2-sentence description with 3 relevant hashtags",
-  "script": "Spoken narration only (70-95 words). Start with a 1-sentence hook. No emojis, no stage directions, no markdown.",
-  "keywords": ["simple visual search term 1", "simple visual search term 2", "simple visual search term 3"]
+  "script": "Spoken narration only (70-95 words). Start with a 1-sentence hook. No emojis, no stage directions, no markdown."
 }}
 """
     response = client.models.generate_content(
@@ -71,7 +81,7 @@ Return ONLY valid JSON with these exact keys:
     raw = response.text.strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
     data = json.loads(raw)
-    if not all(k in data for k in ("title", "description", "script", "keywords")):
+    if not all(k in data for k in ("title", "description", "script")):
         raise ValueError(f"Unexpected JSON format from Gemini: {data}")
     return data
 
@@ -103,83 +113,57 @@ def get_audio_duration(audio_path: Path) -> float:
     return float(result.stdout.strip())
 
 
-def download_pexels_clips(keywords: list[str], dest_dir: Path) -> list[Path]:
-    api_key = os.environ.get("PEXELS_API_KEY")
-    if not api_key:
-        raise RuntimeError("Missing PEXELS_API_KEY environment variable.")
-
-    headers = {"Authorization": api_key}
-    downloaded: list[Path] = []
-    seen_ids = set()
-
-    for kw in keywords:
-        resp = requests.get(
-            "https://api.pexels.com/videos/search",
-            headers=headers,
-            params={"query": kw, "orientation": "portrait", "per_page": 5, "size": "medium"},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        videos = resp.json().get("videos", [])
-        for v in videos:
-            vid = v.get("id")
-            if vid in seen_ids:
-                continue
-            files = sorted(
-                [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4" and f.get("height", 0) >= 720],
-                key=lambda x: x.get("height", 0),
-            )
-            if not files:
-                continue
-            url = files[0]["link"]
-            out = dest_dir / f"clip_{len(downloaded)}.mp4"
-            with requests.get(url, stream=True, timeout=60) as r:
-                r.raise_for_status()
-                with out.open("wb") as f:
-                    for chunk in r.iter_content(chunk_size=1024 * 256):
-                        f.write(chunk)
-            seen_ids.add(vid)
-            downloaded.append(out)
-            break
-
-    if not downloaded:
-        raise RuntimeError("Could not find any matching portrait videos on Pexels.")
-    return downloaded
-
-
-def build_video(clips: list[Path], audio_path: Path, srt_path: Path, output_path: Path) -> None:
+def build_video(title: str, audio_path: Path, srt_path: Path, output_path: Path) -> None:
     duration = get_audio_duration(audio_path)
-    per_clip = duration / len(clips)
+    bg_color, accent_color, card_color = random.choice(THEMES)
 
-    normalized: list[Path] = []
-    for idx, clip in enumerate(clips):
-        norm = WORK_DIR / f"norm_{idx}.mp4"
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(clip),
-                "-t", f"{per_clip:.2f}",
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30",
-                "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                str(norm),
-            ],
-            check=True,
-        )
-        normalized.append(norm)
+    title_file = WORK_DIR / "title.txt"
+    words = title.split()
+    lines, current = [], ""
+    for w in words:
+        if len(current) + len(w) + 1 <= 24:
+            current = f"{current} {w}".strip()
+        else:
+            lines.append(current)
+            current = w
+    if current:
+        lines.append(current)
+    title_file.write_text("\n".join(lines[:3]), encoding="utf-8")
 
-    concat_list = WORK_DIR / "concat.txt"
-    concat_list.write_text("\n".join(f"file '{p.resolve()}'" for p in normalized), encoding="utf-8")
-
-    # Escape path for FFmpeg subtitles filter
+    title_path_escaped = str(title_file.resolve()).replace("\\", "/").replace(":", "\\:")
     srt_escaped = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
-    style = "FontName=DejaVu Sans,FontSize=18,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=180"
+
+    sub_style = (
+        "FontName=DejaVu Sans,FontSize=18,Bold=1,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        "Outline=2,Alignment=2,MarginV=340"
+    )
+
+    vf = ",".join([
+        f"drawbox=x=70:y=260:w=940:h=1400:color={card_color}@0.92:t=fill",
+        f"drawbox=x=70:y=260:w=940:h=12:color={accent_color}@1.0:t=fill",
+        f"drawbox=x=0:y=0:w='iw*t/{duration:.3f}':h=14:color={accent_color}@1.0:t=fill",
+        (
+            f"drawtext=fontfile={FONT_BOLD}:textfile='{title_path_escaped}':"
+            f"fontcolor=white:fontsize=56:line_spacing=18:"
+            f"x=(w-text_w)/2:y=380"
+        ),
+        f"drawbox=x=240:y=660:w=600:h=6:color={accent_color}@0.85:t=fill",
+        (
+            f"drawtext=fontfile={FONT_BOLD}:text='QUICK EXPLAINER':"
+            f"fontcolor={accent_color}:fontsize=28:"
+            f"x=(w-text_w)/2:y=1540"
+        ),
+        f"subtitles='{srt_escaped}':force_style='{sub_style}'",
+    ])
 
     subprocess.run(
         [
             "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            "-f", "lavfi", "-i", f"color=c={bg_color}:s=1080x1920:r=30:d={duration:.2f}",
             "-i", str(audio_path),
-            "-vf", f"subtitles='{srt_escaped}':force_style='{style}'",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "21",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "medium", "-crf", "21", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k",
             "-shortest", "-movflags", "+faststart",
             str(output_path),
@@ -212,7 +196,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> None:
         "snippet": {
             "title": title[:100],
             "description": description,
-            "categoryId": "27",  # Education
+            "categoryId": "27",
         },
         "status": {
             "privacyStatus": PRIVACY_STATUS,
@@ -239,8 +223,7 @@ def main() -> None:
     srt_path = WORK_DIR / "captions.srt"
     asyncio.run(create_voiceover_and_srt(script_data["script"], audio_path, srt_path))
 
-    clips = download_pexels_clips(script_data["keywords"], WORK_DIR)
-    build_video(clips, audio_path, srt_path, FINAL_VIDEO)
+    build_video(script_data["title"], audio_path, srt_path, FINAL_VIDEO)
 
     upload_to_youtube(FINAL_VIDEO, script_data["title"], script_data["description"])
     mark_topic_used(topic)
