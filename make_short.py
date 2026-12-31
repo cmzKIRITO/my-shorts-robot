@@ -1,9 +1,7 @@
 """
-Automated YouTube Shorts Generator (Gemini-Only Edition)
-Pipeline: Topic -> Gemini Script -> Edge-TTS Voice + Subtitles -> Animated 9:16 Video (FFmpeg) -> YouTube Upload (optional)
-No Pexels or Pixabay key required!
+Automated YouTube Shorts Generator (Gemini + gTTS Reliable Edition)
+Pipeline: Topic -> Gemini Script -> gTTS Voice + Timed Captions -> Animated 9:16 Video (FFmpeg) -> YouTube Upload (optional)
 """
-import asyncio
 import json
 import os
 import random
@@ -12,12 +10,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-import edge_tts
 from dotenv import load_dotenv
 from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from gtts import gTTS
 
 load_dotenv()
 
@@ -28,9 +26,7 @@ WORK_DIR = ROOT / "work"
 OUTPUT_DIR = ROOT / "output"
 FINAL_VIDEO = OUTPUT_DIR / "short.mp4"
 
-VOICE = os.getenv("EDGE_TTS_VOICE", "en-US-AndrewNeural")
 PRIVACY_STATUS = os.getenv("YOUTUBE_PRIVACY", "private")
-
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 THEMES = [
@@ -86,18 +82,6 @@ Return ONLY valid JSON with these exact keys:
     return data
 
 
-async def create_voiceover_and_srt(text: str, audio_path: Path, srt_path: Path) -> None:
-    communicate = edge_tts.Communicate(text, VOICE)
-    submaker = edge_tts.SubMaker()
-    with audio_path.open("wb") as audio_file:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                submaker.feed(chunk)
-    srt_path.write_text(submaker.get_srt(), encoding="utf-8")
-
-
 def get_audio_duration(audio_path: Path) -> float:
     result = subprocess.run(
         [
@@ -113,8 +97,37 @@ def get_audio_duration(audio_path: Path) -> float:
     return float(result.stdout.strip())
 
 
-def build_video(title: str, audio_path: Path, srt_path: Path, output_path: Path) -> None:
+def format_srt_time(seconds: float) -> str:
+    ms = int(round((seconds - int(seconds)) * 1000))
+    total = int(seconds)
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def create_voiceover_and_srt(text: str, audio_path: Path, srt_path: Path) -> float:
+    tts = gTTS(text=text, lang="en", slow=False)
+    tts.save(str(audio_path))
     duration = get_audio_duration(audio_path)
+
+    words = text.split()
+    chunks = [" ".join(words[i:i + 6]) for i in range(0, len(words), 6)]
+    total_chars = max(sum(len(c) for c in chunks), 1)
+
+    t = 0.0
+    srt_lines = []
+    for idx, chunk in enumerate(chunks, start=1):
+        chunk_dur = duration * (len(chunk) / total_chars)
+        start = format_srt_time(t)
+        end = format_srt_time(min(t + chunk_dur, duration))
+        srt_lines.append(f"{idx}\n{start} --> {end}\n{chunk}\n")
+        t += chunk_dur
+
+    srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
+    return duration
+
+
+def build_video(title: str, audio_path: Path, srt_path: Path, duration: float, output_path: Path) -> None:
     bg_color, accent_color, card_color = random.choice(THEMES)
 
     title_file = WORK_DIR / "title.txt"
@@ -134,9 +147,9 @@ def build_video(title: str, audio_path: Path, srt_path: Path, output_path: Path)
     srt_escaped = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
 
     sub_style = (
-        "FontName=DejaVu Sans,FontSize=18,Bold=1,"
+        "FontName=DejaVu Sans,FontSize=20,Bold=1,"
         "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-        "Outline=2,Alignment=2,MarginV=340"
+        "Outline=2,Alignment=2,MarginV=360"
     )
 
     vf = ",".join([
@@ -221,9 +234,9 @@ def main() -> None:
 
     audio_path = WORK_DIR / "voice.mp3"
     srt_path = WORK_DIR / "captions.srt"
-    asyncio.run(create_voiceover_and_srt(script_data["script"], audio_path, srt_path))
+    duration = create_voiceover_and_srt(script_data["script"], audio_path, srt_path)
 
-    build_video(script_data["title"], audio_path, srt_path, FINAL_VIDEO)
+    build_video(script_data["title"], audio_path, srt_path, duration, FINAL_VIDEO)
 
     upload_to_youtube(FINAL_VIDEO, script_data["title"], script_data["description"])
     mark_topic_used(topic)
