@@ -1,0 +1,60 @@
+name: Daily YouTube Short
+
+on:
+  schedule:
+    # Runs every day at 09:00 UTC (2:30 PM IST)
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  make-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get robot files
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python tools
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Make today's Short
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY: private
+        run: python make_short.py
+
+      - name: Save video copy to download
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-short
+          path: output/short.mp4
+          if-no-files-found: ignore
+
+      - name: Remember finished topic
+        run: |
+          if [ -f used_topics.txt ]; then
+            git config user.name "shorts-robot"
+            git config user.email "shorts-robot@users.noreply.github.com"
+            git add used_topics.txt
+            git diff --cached --quiet || git commit -m "Mark topic as used"
+            git push
+          fi
